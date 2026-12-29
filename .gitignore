@@ -1,0 +1,33 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Voice models & generated audio (keep local)
+*.onnx
+backend/voices/telugu/telugu-test.wav
+
+# Runtime databases and private uploads
+*.db
+*.sqlite
+*.sqlite3
+backend/data/
+backend/private_uploads/
+
+# Node
+node_modules/
+dist/
+build/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
