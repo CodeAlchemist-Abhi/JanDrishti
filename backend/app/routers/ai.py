@@ -11,11 +11,16 @@ from pydantic import BaseModel, Field
 from app.ai.agents import orchestrator
 from app.ai.gemini import generate_chat_reply
 from app.ai.knowledge import LIFE_EVENTS, build_knowledge_graph, serialize_service
-from app.core.config import MAX_TTS_CHARS
+from app.core.config import MAX_STT_BYTES, MAX_TTS_CHARS
 from app.database.db import db_session
 from app.security.auth import get_optional_user
 from app.security.files import ALLOWED_DOCUMENT_TYPES, store_private_file, validate_and_read_upload
 from app.security.ratelimit import enforce_rate_limit
+from app.services.sarvam import (
+    is_sarvam_configured,
+    synthesize_telugu_with_sarvam,
+    transcribe_audio_with_sarvam,
+)
 from app.services.tts import is_telugu_tts_available, synthesize_telugu_wav
 from app.utils.text import clean_tts_text, utc_now_iso
 
@@ -28,6 +33,8 @@ class ChatRequest(BaseModel):
 
 class TTSRequest(BaseModel):
     text: str
+    language_code: str = Field(default="te-IN", pattern="^(te|te-IN|hi|hi-IN|en|en-IN)$")
+    prefer_provider: str | None = Field(default=None, pattern="^(sarvam|piper)$")
 
 
 class CopilotRequest(BaseModel):
@@ -72,42 +79,120 @@ def generate_telugu_speech(request: TTSRequest):
             detail=f"Text is too long for speech synthesis (max {MAX_TTS_CHARS} characters).",
         )
 
-    if not is_telugu_tts_available():
+    lang_code = request.language_code
+    if lang_code in ("te", "hi", "en"):
+        lang_code = f"{lang_code}-IN"
+
+    sarvam_ok = is_sarvam_configured()
+    piper_ok = is_telugu_tts_available()
+    use_sarvam = sarvam_ok and request.prefer_provider != "piper"
+    fallback_used = False
+    result = None
+
+    if use_sarvam:
+        try:
+            result = synthesize_telugu_with_sarvam(cleaned_text, language_code=lang_code)
+        except Exception as sarvam_error:
+            print(f"[TTS] Sarvam failed ({sarvam_error}); attempting Piper fallback.")
+            fallback_used = True
+
+    if result is None:
+        if lang_code != "te-IN":
+            raise HTTPException(
+                status_code=503,
+                detail="Sarvam TTS is temporarily unavailable for this language.",
+            )
+        if not piper_ok:
+            raise HTTPException(
+                status_code=500,
+                detail="Neither Sarvam TTS nor local Piper Telugu voice model is available.",
+            )
+        try:
+            result = synthesize_telugu_wav(cleaned_text)
+            result["provider"] = "piper"
+            result["model"] = "te_IN-venkatesh-medium"
+        except FileNotFoundError as error:
+            print("TTS model error:", error)
+            raise HTTPException(
+                status_code=500,
+                detail="Piper or Telugu voice model files are missing.",
+            )
+        except Exception as error:
+            print("TTS error:", error)
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to generate Telugu speech.",
+            )
+
+    provider = result.get("provider", "piper")
+    model = result.get("model", "te_IN-venkatesh-medium")
+    return Response(
+        content=result["wav_bytes"],
+        media_type="audio/wav",
+        headers={
+            "Content-Disposition": 'inline; filename="jandrishti-telugu.wav"',
+            "Cache-Control": "no-store",
+            "Server-Timing": (
+                f"load;dur={result['load_ms']:.1f}, "
+                f"synth;dur={result['synth_ms']:.1f}, "
+                f"total;dur={result['total_ms']:.1f}"
+            ),
+            "X-TTS-Load-Ms": f"{result['load_ms']:.1f}",
+            "X-TTS-Synth-Ms": f"{result['synth_ms']:.1f}",
+            "X-TTS-Total-Ms": f"{result['total_ms']:.1f}",
+            "X-TTS-Audio-Duration-Ms": f"{result['audio_duration_ms']:.1f}",
+            "X-TTS-Provider": provider,
+            "X-TTS-Model": model,
+            "X-TTS-Fallback-Used": "true" if fallback_used else "false",
+        },
+    )
+
+
+ALLOWED_STT_EXTENSIONS = {".wav", ".mp3", ".webm", ".ogg", ".m4a", ".aac", ".flac"}
+
+
+@router.post("/api/stt")
+async def transcribe_speech(
+    request: Request,
+    file: UploadFile = File(...),
+    language_code: str = Form(default="te-IN"),
+):
+    enforce_rate_limit(request, scope="sarvam_stt", max_requests=30, window_seconds=60)
+    if not is_sarvam_configured():
         raise HTTPException(
-            status_code=500,
-            detail="Piper or Telugu voice model files are missing.",
+            status_code=503,
+            detail="Sarvam Speech-to-Text is not configured on the backend.",
         )
 
-    try:
-        result = synthesize_telugu_wav(cleaned_text)
-        return Response(
-            content=result["wav_bytes"],
-            media_type="audio/wav",
-            headers={
-                "Content-Disposition": 'inline; filename="jandrishti-telugu.wav"',
-                "Cache-Control": "no-store",
-                "Server-Timing": (
-                    f"load;dur={result['load_ms']:.1f}, "
-                    f"synth;dur={result['synth_ms']:.1f}, "
-                    f"total;dur={result['total_ms']:.1f}"
-                ),
-                "X-TTS-Load-Ms": f"{result['load_ms']:.1f}",
-                "X-TTS-Synth-Ms": f"{result['synth_ms']:.1f}",
-                "X-TTS-Total-Ms": f"{result['total_ms']:.1f}",
-                "X-TTS-Audio-Duration-Ms": f"{result['audio_duration_ms']:.1f}",
-            },
-        )
-    except FileNotFoundError as error:
-        print("TTS model error:", error)
+    allowed_langs = {"te-IN", "hi-IN", "en-IN", "unknown"}
+    normalized_lang = language_code if language_code in allowed_langs else "te-IN"
+
+    filename = Path(file.filename or "recording.webm").name
+    ext = Path(filename).suffix.lower()
+    if ext and ext not in ALLOWED_STT_EXTENSIONS:
         raise HTTPException(
-            status_code=500,
-            detail="Piper or Telugu voice model files are missing.",
+            status_code=400,
+            detail="Unsupported audio format for transcription.",
+        )
+
+    audio_bytes = await file.read(MAX_STT_BYTES + 1)
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Audio recording is empty.")
+    if len(audio_bytes) > MAX_STT_BYTES:
+        raise HTTPException(status_code=413, detail="Audio recording exceeds 10 MB limit.")
+
+    try:
+        return transcribe_audio_with_sarvam(
+            audio_bytes,
+            filename=filename,
+            content_type=file.content_type or "audio/webm",
+            language_code=normalized_lang,
         )
     except Exception as error:
-        print("TTS error:", error)
+        print(f"[STT] Sarvam transcription failed: {error}")
         raise HTTPException(
-            status_code=500,
-            detail="Unable to generate Telugu speech.",
+            status_code=502,
+            detail="Sarvam speech transcription failed. You can retry or use browser speech recognition.",
         )
 
 

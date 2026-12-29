@@ -76,6 +76,11 @@ def _serialize_complaint(row, *, include_private: bool = False) -> dict:
         "status": row["status"],
         "priority": row["priority"],
         "geofence_status": row["geofence_status"],
+        "reported_officer_attendance_status": (
+            row["reported_officer_attendance_status"]
+            if "reported_officer_attendance_status" in row.keys()
+            else "unknown"
+        ),
         "distance_from_office_m": row["distance_from_office_m"],
         "gps_accuracy_m": row["gps_accuracy_m"],
         "integrity_flags": json.loads(row["integrity_flags_json"] or "[]"),
@@ -218,10 +223,20 @@ async def submit_complaint(
         office = conn.execute("SELECT * FROM offices WHERE id = ?", (office_id,)).fetchone()
         if not office:
             raise HTTPException(status_code=404, detail="Selected office not found.")
+        reported_officer_status = "unknown"
         if officer_id is not None:
-            off_row = conn.execute("SELECT id FROM officers WHERE id = ? AND office_id = ?", (officer_id, office_id)).fetchone()
+            off_row = conn.execute(
+                "SELECT id, user_id, attendance_status FROM officers WHERE id = ? AND office_id = ?",
+                (officer_id, office_id),
+            ).fetchone()
             if not off_row:
                 raise HTTPException(status_code=400, detail="Selected officer does not belong to this office.")
+            if user and user.get("role") == "officer" and off_row["user_id"] == user.get("id"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Officers cannot submit citizen allegations against themselves.",
+                )
+            reported_officer_status = off_row["attendance_status"] or "unknown"
 
         geo = evaluate_geoproof(
             conn,
@@ -239,10 +254,11 @@ async def submit_complaint(
                 case_id, citizen_user_id, citizen_alias, office_id, officer_id, service_id,
                 category, title, description, status, priority,
                 latitude, longitude, gps_accuracy_m, distance_from_office_m, geofence_status,
+                reported_officer_attendance_status,
                 integrity_flags_json, consent_given, is_verified_for_score, verification_outcome,
                 data_source, retention_expires_at, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Submitted', 'normal',
-                      ?, ?, ?, ?, ?, ?, 1, 0, 'unverified',
+                      ?, ?, ?, ?, ?, ?, ?, 1, 0, 'unverified',
                       'CITIZEN_REPORT', ?, ?, ?)
             """,
             (
@@ -260,6 +276,7 @@ async def submit_complaint(
                 gps_accuracy_m,
                 geo["distance_from_office_m"],
                 geo["geofence_status"],
+                reported_officer_status,
                 json.dumps(geo["integrity_flags"]),
                 retention_exp,
                 now,
@@ -299,7 +316,10 @@ async def submit_complaint(
             "case_submitted",
             None,
             "Submitted",
-            f"Report submitted (geofence={geo['geofence_status']}). Treated as allegation awaiting verification.",
+            (
+                f"Report submitted (officer_status_at_report={reported_officer_status}, "
+                f"geofence={geo['geofence_status']}). Treated as allegation awaiting verification."
+            ),
             now,
         )
         create_notification(

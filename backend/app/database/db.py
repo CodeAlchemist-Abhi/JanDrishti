@@ -222,6 +222,7 @@ CREATE TABLE IF NOT EXISTS complaints (
     gps_accuracy_m REAL,
     distance_from_office_m REAL,
     geofence_status TEXT NOT NULL DEFAULT 'not_provided',
+    reported_officer_attendance_status TEXT NOT NULL DEFAULT 'unknown',
     integrity_flags_json TEXT NOT NULL DEFAULT '[]',
     consent_given INTEGER NOT NULL DEFAULT 0,
     is_verified_for_score INTEGER NOT NULL DEFAULT 0,
@@ -390,11 +391,24 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
 """
 
 
+def _run_migrations(conn: sqlite3.Connection) -> None:
+    """Apply safe, idempotent schema migrations for existing SQLite databases."""
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(complaints)").fetchall()
+    }
+    if "reported_officer_attendance_status" not in cols:
+        conn.execute(
+            "ALTER TABLE complaints ADD COLUMN reported_officer_attendance_status TEXT NOT NULL DEFAULT 'unknown'"
+        )
+
+
 def init_db(db_path=None) -> None:
     global _INITIALIZED
     with _SCHEMA_LOCK:
         with db_session(db_path) as conn:
             conn.executescript(SCHEMA_SQL)
+            _run_migrations(conn)
         _INITIALIZED = True
 
 

@@ -15,6 +15,7 @@ import {
   API_BASE_URL,
   API_URL,
   TTS_URL,
+  STT_URL,
   HEALTH_URL,
   LANGUAGES,
   BACKEND_LANGUAGE_TO_BCP47,
@@ -23,6 +24,18 @@ import {
   SILENT_WAV_DATA_URL,
   nowMs,
 } from './lib/constants'
+import {
+  VOICE_STATES,
+  detectReportIntent,
+  detectConfirmIntent,
+  detectCancelIntent,
+  extractWaitMinutes,
+  detectMarkedPresentMention,
+  findOfficerMention,
+  getNextMissingPrompt,
+  buildReportSummary,
+  buildCleanTitle,
+} from './lib/voiceIntent'
 
 const parseViewFromHash = () => {
   if (typeof window === 'undefined') return VIEWS.HOME
@@ -59,16 +72,42 @@ function App() {
   const [speakingMessageId, setSpeakingMessageId] = useState(null)
   const [pendingAudioReady, setPendingAudioReady] = useState(false)
   const [backendStatus, setBackendStatus] = useState('checking')
+  const [sarvamConfigured, setSarvamConfigured] = useState(false)
   const [selectedLanguage, setSelectedLanguage] = useState('te-IN')
   const [transcript, setTranscript] = useState('')
   const [voiceStatus, setVoiceStatus] = useState('Your AI assistant is ready')
+  const [voiceState, setVoiceState] = useState(VOICE_STATES.IDLE)
+  const [officerContext, setOfficerContext] = useState(null)
+  const [liveInitialOfficeId, setLiveInitialOfficeId] = useState(() => {
+    if (typeof window === 'undefined') return null
+    return window.history.state?.liveOfficeId ?? null
+  })
+  const [liveSelectedOfficerId, setLiveSelectedOfficerId] = useState(() => {
+    if (typeof window === 'undefined') return null
+    return window.history.state?.liveOfficerId ?? null
+  })
+  const [voiceReportDraft, setVoiceReportDraft] = useState(null)
+  const [draftSubmitting, setDraftSubmitting] = useState(false)
+  const [submittedCaseId, setSubmittedCaseId] = useState('')
 
   // Platform state
   const [user, setUser] = useState(null)
   const [authModalOpen, setAuthModalOpen] = useState(false)
   const [notifications, setNotifications] = useState([])
   const [activeDisruptions, setActiveDisruptions] = useState([])
-  const [trustInitialOfficeId, setTrustInitialOfficeId] = useState(null)
+  const [attendanceRecords, setAttendanceRecords] = useState([])
+  const [trustInitialOfficeId, setTrustInitialOfficeId] = useState(() => {
+    if (typeof window === 'undefined') return null
+    return window.history.state?.trustOfficeId ?? null
+  })
+  const [trustInitialOfficerId, setTrustInitialOfficerId] = useState(() => {
+    if (typeof window === 'undefined') return null
+    return window.history.state?.trustOfficerId ?? null
+  })
+  const [trustInitialTab, setTrustInitialTab] = useState(() => {
+    if (typeof window === 'undefined') return null
+    return window.history.state?.trustTab ?? null
+  })
   const [highContrast, setHighContrast] = useState(false)
   const [largeText, setLargeText] = useState(false)
 
@@ -77,6 +116,10 @@ function App() {
   const historyIndexRef = useRef(getInitialHistoryState().idx)
   const recognitionRef = useRef(null)
   const recognitionErrorRef = useRef(null)
+  const mediaRecorderRef = useRef(null)
+  const mediaStreamRef = useRef(null)
+  const audioChunksRef = useRef([])
+  const sttAbortRef = useRef(null)
   const voiceOpenRef = useRef(false)
   const audioRef = useRef(null)
   const audioUrlRef = useRef(null)
@@ -95,22 +138,31 @@ function App() {
     document.documentElement.classList.toggle('jd-large-text', largeText)
   }, [highContrast, largeText])
 
-  // History-synced navigation (preserves Chat state & Back/Forward behavior)
-  const navigateTo = useCallback((nextView, { replace = false } = {}) => {
+  // History-synced navigation (preserves Chat state, officer context & Back/Forward behavior)
+  const navigateTo = useCallback((nextView, { replace = false, meta = {} } = {}) => {
     if (!VALID_VIEWS.has(nextView)) return
-    if (activeViewRef.current === nextView && !replace) return
+    if (activeViewRef.current === nextView && !replace && Object.keys(meta).length === 0) return
 
     const currentIdx = historyIndexRef.current
     const nextIdx = replace ? currentIdx : currentIdx + 1
 
     if (typeof window !== 'undefined') {
-      const state = { view: nextView, idx: nextIdx }
+      const state = {
+        ...(replace ? window.history.state || {} : {}),
+        view: nextView,
+        idx: nextIdx,
+        ...meta,
+      }
       const targetHash = `#${nextView}`
       if (replace) {
         window.history.replaceState(state, '', targetHash)
       } else {
         window.history.pushState(state, '', targetHash)
       }
+    }
+
+    if (nextView !== VIEWS.LIVE && nextView !== VIEWS.TRUST) {
+      setOfficerContext(null)
     }
 
     historyIndexRef.current = nextIdx
@@ -163,6 +215,18 @@ function App() {
       activeViewRef.current = targetView
       setActiveView(targetView)
       setCanGoBack(targetIdx > 0)
+
+      if (targetView === VIEWS.LIVE) {
+        setLiveInitialOfficeId(state?.liveOfficeId ?? null)
+        setLiveSelectedOfficerId(state?.liveOfficerId ?? null)
+        if (!state?.liveOfficeId) setOfficerContext(null)
+      } else if (targetView === VIEWS.TRUST) {
+        setTrustInitialOfficeId(state?.trustOfficeId ?? null)
+        setTrustInitialOfficerId(state?.trustOfficerId ?? null)
+        setTrustInitialTab(state?.trustTab ?? null)
+      } else {
+        setOfficerContext(null)
+      }
     }
 
     window.addEventListener('popstate', handlePopState)
@@ -178,6 +242,7 @@ function App() {
       }
       const data = await response.json()
       setBackendStatus(data?.status === 'healthy' ? 'online' : 'offline')
+      setSarvamConfigured(Boolean(data?.sarvam_configured))
     } catch {
       setBackendStatus('offline')
     }
@@ -189,6 +254,9 @@ function App() {
       checkBackendHealth()
       apiRequest('/api/disruptions?active_only=true')
         .then((res) => setActiveDisruptions(res.disruptions || []))
+        .catch(() => {})
+      apiRequest('/api/attendance')
+        .then((res) => setAttendanceRecords(res.records || []))
         .catch(() => {})
       apiRequest('/api/connect/notifications')
         .then((res) => setNotifications(res.notifications || []))
@@ -294,14 +362,42 @@ function App() {
     [revokeAudioUrl]
   )
 
+  const stopMediaRecorder = useCallback(({ discard = false } = {}) => {
+    if (sttAbortRef.current) {
+      sttAbortRef.current.abort()
+      sttAbortRef.current = null
+    }
+    const recorder = mediaRecorderRef.current
+    if (recorder && recorder.state !== 'inactive') {
+      if (discard) {
+        recorder.ondataavailable = null
+        recorder.onstop = null
+      }
+      try {
+        recorder.stop()
+      } catch {
+        // Already stopped
+      }
+    }
+    if (discard) {
+      mediaRecorderRef.current = null
+      audioChunksRef.current = []
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop())
+        mediaStreamRef.current = null
+      }
+    }
+  }, [])
+
   useEffect(() => {
     return () => {
       voiceOpenRef.current = false
       recognitionRef.current?.abort()
       recognitionRef.current = null
+      stopMediaRecorder({ discard: true })
       stopPlayback({ clearSrc: true })
     }
-  }, [stopPlayback])
+  }, [stopPlayback, stopMediaRecorder])
 
   const detectReplyLanguage = (text, fallback = 'en-IN') => {
     const teluguCount = (text.match(/[\u0C00-\u0C7F]/g) || []).length
@@ -385,7 +481,10 @@ function App() {
       const response = await fetch(TTS_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: cleanedText }),
+        body: JSON.stringify({
+          text: cleanedText,
+          language_code: 'te-IN',
+        }),
         signal: controller.signal,
       })
 
@@ -402,6 +501,16 @@ function App() {
         }
         throw new Error(detail)
       }
+
+      const ttsProvider = response.headers.get('X-TTS-Provider') || 'piper'
+      const ttsModel = response.headers.get('X-TTS-Model') || ''
+      const fallbackUsed = response.headers.get('X-TTS-Fallback-Used') === 'true'
+      const providerLabel =
+        ttsProvider === 'sarvam'
+          ? 'Sarvam'
+          : fallbackUsed
+            ? 'Piper fallback'
+            : 'Piper'
 
       const downloadStartMs = nowMs()
       const audioBytes = await response.arrayBuffer()
@@ -432,7 +541,7 @@ function App() {
         if (canContinue()) {
           setPendingAudioReady(false)
           setIsSpeaking(true)
-          setVoiceStatus('JanDrishti is speaking in తెలుగు...')
+          setVoiceStatus(`JanDrishti is speaking in తెలుగు (${providerLabel})...`)
         }
       }
 
@@ -440,6 +549,9 @@ function App() {
         if (loggedPlaying) return
         loggedPlaying = true
         console.info('[JanDrishti Timing] Telugu TTS playback started', {
+          provider: ttsProvider,
+          model: ttsModel,
+          fallbackUsed,
           textChars: cleanedText.length,
           backendLoadMs: Number(response.headers.get('X-TTS-Load-Ms') || 0),
           backendSynthMs: Number(response.headers.get('X-TTS-Synth-Ms') || 0),
@@ -697,20 +809,144 @@ function App() {
     }
   }
 
-  const startListening = () => {
+  const startSarvamTeluguRecording = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      return false
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!voiceOpenRef.current) {
+        stream.getTracks().forEach((t) => t.stop())
+        return true
+      }
+      mediaStreamRef.current = stream
+      audioChunksRef.current = []
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : ''
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
+      mediaRecorderRef.current = recorder
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data)
+        }
+      }
+
+      recorder.onstop = async () => {
+        const chunks = audioChunksRef.current
+        audioChunksRef.current = []
+        mediaRecorderRef.current = null
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getTracks().forEach((t) => t.stop())
+          mediaStreamRef.current = null
+        }
+        isListeningRef.current = false
+        setIsListening(false)
+
+        if (!voiceOpenRef.current || chunks.length === 0) return
+
+        const blobType = recorder.mimeType || 'audio/webm'
+        const ext = blobType.includes('ogg') ? 'ogg' : blobType.includes('mp4') ? 'm4a' : 'webm'
+        const blob = new Blob(chunks, { type: blobType })
+        const form = new FormData()
+        form.append('file', blob, `telugu-voice.${ext}`)
+        form.append('language_code', 'te-IN')
+
+        const controller = new AbortController()
+        sttAbortRef.current = controller
+        setVoiceState(VOICE_STATES.UNDERSTANDING)
+        setVoiceStatus('Transcribing తెలుగు speech via Sarvam AI...')
+
+        try {
+          const t0 = nowMs()
+          const resp = await fetch(STT_URL, {
+            method: 'POST',
+            body: form,
+            signal: controller.signal,
+          })
+          if (!voiceOpenRef.current) return
+          if (!resp.ok) {
+            let detail = `STT error (${resp.status})`
+            try {
+              const errJson = await resp.json()
+              if (errJson?.detail) detail = errJson.detail
+            } catch {
+              // Keep status fallback
+            }
+            throw new Error(detail)
+          }
+          const data = await resp.json()
+          const text = (data?.transcript || '').trim()
+          console.info('[JanDrishti Timing] Sarvam STT completed', {
+            model: data?.model,
+            serverMs: data?.timing_ms,
+            clientMs: Math.round(nowMs() - t0),
+            chars: text.length,
+          })
+          if (text) {
+            finalTranscriptRef.current = text
+            interimTranscriptRef.current = ''
+            setTranscript(text)
+            setVoiceState(VOICE_STATES.IDLE)
+            setVoiceStatus('Recording complete (Sarvam STT). Review your question.')
+          } else {
+            setVoiceState(VOICE_STATES.ERROR)
+            setVoiceStatus('No clear Telugu speech detected. Please try again.')
+          }
+        } catch (err) {
+          if (err.name === 'AbortError' || !voiceOpenRef.current) return
+          console.error('Sarvam STT error:', err)
+          setVoiceState(VOICE_STATES.ERROR)
+          setVoiceStatus(`Telugu transcription error: ${err.message}`)
+        } finally {
+          if (sttAbortRef.current === controller) sttAbortRef.current = null
+        }
+      }
+
+      isListeningRef.current = true
+      setIsListening(true)
+      setVoiceState(VOICE_STATES.LISTENING)
+      setVoiceStatus('Listening in తెలుగు (Sarvam STT)...')
+      recorder.start()
+      return true
+    } catch (err) {
+      if (err?.name === 'NotAllowedError') {
+        setVoiceState(VOICE_STATES.ERROR)
+        setVoiceStatus('Microphone permission denied. Allow microphone access in Chrome.')
+        return true
+      }
+      console.warn('MediaRecorder unavailable; falling back to browser SpeechRecognition:', err)
+      return false
+    }
+  }
+
+  const startListening = async () => {
+    if (requestInProgressRef.current || isListeningRef.current) return
+
+    stopPlayback()
+    stopMediaRecorder({ discard: true })
+    recognitionErrorRef.current = null
+    finalTranscriptRef.current = ''
+    interimTranscriptRef.current = ''
+    setTranscript('')
+
+    // Use Sarvam STT for Telugu when configured; preserve browser SpeechRecognition for EN/HI & fallback.
+    if (selectedLanguage === 'te-IN' && sarvamConfigured) {
+      const started = await startSarvamTeluguRecording()
+      if (started) return
+    }
+
     const SpeechRecognition =
       window.SpeechRecognition || window.webkitSpeechRecognition
     if (!SpeechRecognition) {
       setVoiceStatus('Speech recognition is unavailable. Please use Google Chrome.')
       return
     }
-    if (requestInProgressRef.current || isListeningRef.current) return
-
-    stopPlayback()
-    recognitionErrorRef.current = null
-    finalTranscriptRef.current = ''
-    interimTranscriptRef.current = ''
-    setTranscript('')
 
     const recognition = new SpeechRecognition()
     recognition.lang = selectedLanguage
@@ -725,7 +961,8 @@ function App() {
       }
       isListeningRef.current = true
       setIsListening(true)
-      setVoiceStatus('Listening... Speak your question.')
+      setVoiceState(VOICE_STATES.LISTENING)
+      setVoiceStatus('Listening... Speak your question or say "Report this officer".')
     }
 
     recognition.onresult = (event) => {
@@ -762,6 +999,7 @@ function App() {
       }
       isListeningRef.current = false
       setIsListening(false)
+      setVoiceState(VOICE_STATES.ERROR)
     }
 
     recognition.onend = () => {
@@ -797,9 +1035,163 @@ function App() {
   }
 
   const finishRecording = () => {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+      setVoiceStatus('Finishing తెలుగు recording...')
+      mediaRecorderRef.current.stop()
+      return
+    }
     if (recognitionRef.current && isListeningRef.current) {
       setVoiceStatus('Finishing recording...')
       recognitionRef.current.stop()
+    }
+  }
+
+  const confirmAndSubmitVoiceReport = async (draftOverride = null) => {
+    const draft = draftOverride || voiceReportDraft
+    if (!draft || draftSubmitting) return
+    if (!draft.office_id || !draft.description || draft.description.trim().length < 10) {
+      setVoiceState(VOICE_STATES.ERROR)
+      setVoiceStatus('Please complete office and incident description before submitting.')
+      return
+    }
+    if (
+      user?.role === 'officer' &&
+      draft.officer_id &&
+      Number(user.office_id) === Number(draft.office_id) &&
+      attendanceRecords.some(
+        (r) => Number(r.officer_id) === Number(draft.officer_id) && r.full_name === user.full_name.replace(/\s*\(.*\)$/, '')
+      )
+    ) {
+      setVoiceState(VOICE_STATES.ERROR)
+      setVoiceStatus('Officers cannot submit citizen allegations against themselves.')
+      return
+    }
+
+    setDraftSubmitting(true)
+    setVoiceState(VOICE_STATES.PREPARING)
+    setVoiceStatus('Submitting confirmed report...')
+
+    try {
+      const form = new FormData()
+      form.append('office_id', String(draft.office_id))
+      if (draft.officer_id) form.append('officer_id', String(draft.officer_id))
+      form.append('title', buildCleanTitle(draft))
+      const waitSuffix =
+        draft.wait_minutes != null
+          ? ` (Reported wait: ${draft.wait_minutes} min)`
+          : ''
+      form.append('description', `${draft.description.trim()}${waitSuffix}`)
+      form.append('consent_given', 'true')
+
+      const res = await apiRequest('/api/complaints', {
+        method: 'POST',
+        body: form,
+      })
+
+      const newCaseId = res?.complaint?.case_id || ''
+      setSubmittedCaseId(newCaseId)
+      setVoiceReportDraft(null)
+      setVoiceState(VOICE_STATES.SUBMITTED)
+      const doneMsg =
+        selectedLanguage === 'te-IN'
+          ? `మీ ఫిర్యాదు నమోదైంది. కేసు ఐడి: ${newCaseId}.`
+          : `Your report has been submitted. Case ID is ${newCaseId}.`
+      setVoiceStatus(doneMsg)
+      if (voiceOpenRef.current) {
+        await speakResponse(doneMsg, selectedLanguage, { skipStop: true })
+      }
+      navigateTo(VIEWS.TRUST, {
+        replace: true,
+        meta: { trustOfficeId: draft.office_id, trustOfficerId: draft.officer_id, trustTab: 'track' },
+      })
+    } catch (error) {
+      setVoiceState(VOICE_STATES.ERROR)
+      setVoiceStatus(`Unable to submit report: ${error.message}`)
+    } finally {
+      setDraftSubmitting(false)
+    }
+  }
+
+  const startVoiceReportFromContext = async (seedText = '') => {
+    setSubmittedCaseId('')
+    const mentioned = findOfficerMention(seedText, attendanceRecords)
+    const chosen = officerContext?.officer_id
+      ? officerContext
+      : mentioned
+        ? {
+            office_id: mentioned.office_id,
+            office_name: mentioned.office_name,
+            officer_id: mentioned.officer_id,
+            officer_name: mentioned.full_name,
+            designation: mentioned.designation,
+            attendance_status: mentioned.attendance_status,
+            data_source: mentioned.data_source,
+            last_updated: mentioned.last_updated,
+          }
+        : officerContext?.office_id
+          ? officerContext
+          : null
+
+    if (
+      user?.role === 'officer' &&
+      chosen?.officer_name &&
+      user.full_name.startsWith(chosen.officer_name)
+    ) {
+      setVoiceState(VOICE_STATES.ERROR)
+      const msg = 'Officers cannot submit citizen allegations against themselves.'
+      setVoiceStatus(msg)
+      return
+    }
+
+    const waitMinutes = extractWaitMinutes(seedText)
+    const markedPresent = detectMarkedPresentMention(seedText)
+    const nextDraft = {
+      office_id: chosen?.office_id ?? null,
+      office_name: chosen?.office_name ?? '',
+      officer_id: chosen?.officer_id ?? null,
+      officer_name: chosen?.officer_name ?? '',
+      designation: chosen?.designation ?? '',
+      attendance_status: chosen?.attendance_status ?? 'unknown',
+      data_source: chosen?.data_source ?? 'SIMULATED',
+      last_updated: chosen?.last_updated ?? '',
+      wait_minutes: waitMinutes,
+      marked_present_mentioned: markedPresent,
+      title: '',
+      description: seedText && seedText.length >= 10 && !/^(i\s+want\s+to\s+report|report\s+this\s+officer)$/i.test(seedText.trim())
+        ? seedText.trim()
+        : '',
+    }
+    nextDraft.title = buildCleanTitle(nextDraft)
+
+    setVoiceReportDraft(nextDraft)
+
+    if (nextDraft.office_id) {
+      setTrustInitialOfficeId(nextDraft.office_id)
+      setTrustInitialOfficerId(nextDraft.officer_id)
+      setTrustInitialTab('report')
+      navigateTo(VIEWS.TRUST, {
+        meta: {
+          trustOfficeId: nextDraft.office_id,
+          trustOfficerId: nextDraft.officer_id,
+          trustTab: 'report',
+        },
+      })
+    }
+
+    const missingPrompt = getNextMissingPrompt(nextDraft, selectedLanguage)
+    if (missingPrompt) {
+      setVoiceState(VOICE_STATES.COLLECTING)
+      setVoiceStatus(missingPrompt)
+      if (voiceOpenRef.current) {
+        await speakResponse(missingPrompt, selectedLanguage, { skipStop: true })
+      }
+    } else {
+      setVoiceState(VOICE_STATES.AWAITING_CONFIRMATION)
+      const summary = buildReportSummary(nextDraft, selectedLanguage)
+      setVoiceStatus(summary)
+      if (voiceOpenRef.current) {
+        await speakResponse(summary, selectedLanguage, { skipStop: true })
+      }
     }
   }
 
@@ -810,16 +1202,103 @@ function App() {
       setVoiceStatus('Please record a question first.')
       return
     }
+
     stopPlayback()
     unlockAudioElement()
+    finalTranscriptRef.current = ''
+    interimTranscriptRef.current = ''
+    setTranscript('')
+    setVoiceState(VOICE_STATES.UNDERSTANDING)
+
+    // 1. Cancel active voice report draft
+    if (voiceReportDraft && detectCancelIntent(question)) {
+      setVoiceReportDraft(null)
+      setVoiceState(VOICE_STATES.IDLE)
+      setVoiceStatus('Report draft cancelled.')
+      return
+    }
+
+    // 2. Explicit confirmation for a ready voice report draft
+    if (
+      voiceReportDraft &&
+      voiceState === VOICE_STATES.AWAITING_CONFIRMATION &&
+      detectConfirmIntent(question)
+    ) {
+      await confirmAndSubmitVoiceReport(voiceReportDraft)
+      return
+    }
+
+    // 3. Continue collecting missing details for an active voice report draft
+    if (voiceReportDraft) {
+      const updated = { ...voiceReportDraft }
+      const mentioned = findOfficerMention(question, attendanceRecords)
+      if (!updated.officer_id && mentioned) {
+        updated.officer_id = mentioned.officer_id
+        updated.officer_name = mentioned.full_name
+        updated.office_id = mentioned.office_id
+        updated.office_name = mentioned.office_name
+        updated.designation = mentioned.designation
+        updated.attendance_status = mentioned.attendance_status
+        updated.data_source = mentioned.data_source
+        updated.last_updated = mentioned.last_updated
+      }
+      const wait = extractWaitMinutes(question)
+      if (wait != null) updated.wait_minutes = wait
+      if (detectMarkedPresentMention(question)) updated.marked_present_mentioned = true
+      if (!updated.description || updated.description.length < 10) {
+        updated.description = question
+      } else if (!/^\d+\s*(min|minute|minutes|నిమిష)/i.test(question.trim())) {
+        updated.description = `${updated.description} ${question}`.trim()
+      }
+      updated.title = buildCleanTitle(updated)
+      setVoiceReportDraft(updated)
+
+      if (updated.office_id) {
+        setTrustInitialOfficeId(updated.office_id)
+        setTrustInitialOfficerId(updated.officer_id)
+        setTrustInitialTab('report')
+        if (activeViewRef.current !== VIEWS.TRUST) {
+          navigateTo(VIEWS.TRUST, {
+            meta: {
+              trustOfficeId: updated.office_id,
+              trustOfficerId: updated.officer_id,
+              trustTab: 'report',
+            },
+          })
+        }
+      }
+
+      const missingPrompt = getNextMissingPrompt(updated, selectedLanguage)
+      if (missingPrompt) {
+        setVoiceState(VOICE_STATES.COLLECTING)
+        setVoiceStatus(missingPrompt)
+        if (voiceOpenRef.current) {
+          await speakResponse(missingPrompt, selectedLanguage, { skipStop: true })
+        }
+      } else {
+        setVoiceState(VOICE_STATES.AWAITING_CONFIRMATION)
+        const summary = buildReportSummary(updated, selectedLanguage)
+        setVoiceStatus(summary)
+        if (voiceOpenRef.current) {
+          await speakResponse(summary, selectedLanguage, { skipStop: true })
+        }
+      }
+      return
+    }
+
+    // 4. Trigger context-aware officer unavailability report flow
+    if (detectReportIntent(question)) {
+      await startVoiceReportFromContext(question)
+      return
+    }
+
+    // 5. Default preserved Chat voice Q&A flow
     const voiceSubmitStartMs = nowMs()
     setVoiceStatus('Processing your question...')
 
     const result = await sendMessage(question)
     if (result?.reply) {
-      finalTranscriptRef.current = ''
-      interimTranscriptRef.current = ''
-      setTranscript('')
+      setVoiceState(VOICE_STATES.IDLE)
       if (voiceOpenRef.current) {
         await speakResponse(result.reply, result.language || selectedLanguage, {
           skipStop: true,
@@ -831,12 +1310,14 @@ function App() {
         })
       }
     } else if (voiceOpenRef.current) {
+      setVoiceState(VOICE_STATES.ERROR)
       setVoiceStatus('Unable to get a response. Please try again.')
     }
   }
 
   const clearRecording = () => {
     if (isListeningRef.current) recognitionRef.current?.abort()
+    stopMediaRecorder({ discard: true })
     stopPlayback()
     recognitionRef.current = null
     recognitionErrorRef.current = null
@@ -854,6 +1335,7 @@ function App() {
     recognitionErrorRef.current = 'aborted'
     recognitionRef.current?.abort()
     recognitionRef.current = null
+    stopMediaRecorder({ discard: true })
     stopPlayback({ clearSrc: true })
     setIsListening(false)
     finalTranscriptRef.current = ''
@@ -876,10 +1358,32 @@ function App() {
     if (activeView === VIEWS.COMMAND) navigateTo(VIEWS.HOME)
   }
 
-  const handleReportIssueFromLive = (officeId) => {
+  const handleReportIssueFromLive = (officeId = null, officerId = null) => {
     setTrustInitialOfficeId(officeId)
-    navigateTo(VIEWS.TRUST)
+    setTrustInitialOfficerId(officerId)
+    setTrustInitialTab('report')
+    navigateTo(VIEWS.TRUST, {
+      meta: {
+        trustOfficeId: officeId,
+        trustOfficerId: officerId,
+        trustTab: 'report',
+      },
+    })
   }
+
+  const handleLiveContextChange = useCallback((ctx) => {
+    setOfficerContext(ctx)
+    if (typeof window !== 'undefined' && activeViewRef.current === VIEWS.LIVE) {
+      const nextState = {
+        ...(window.history.state || {}),
+        view: VIEWS.LIVE,
+        idx: historyIndexRef.current,
+        liveOfficeId: ctx?.office_id ?? null,
+        liveOfficerId: ctx?.officer_id ?? null,
+      }
+      window.history.replaceState(nextState, '', `#${VIEWS.LIVE}`)
+    }
+  }, [])
 
   const unreadCount = notifications.filter((n) => !n.is_read).length
 
@@ -922,6 +1426,8 @@ function App() {
             navigateTo={navigateTo}
             user={user}
             activeDisruptions={activeDisruptions}
+            attendanceRecords={attendanceRecords}
+            onOpenReport={() => handleReportIssueFromLive(null, null)}
           />
         )}
 
@@ -962,13 +1468,26 @@ function App() {
             onChat={() => navigateTo(VIEWS.CHAT)}
             hasMessages={messages.length > 0}
             onReportIssue={handleReportIssueFromLive}
+            initialOfficeId={liveInitialOfficeId}
+            selectedOfficerId={liveSelectedOfficerId}
+            onContextChange={handleLiveContextChange}
           />
         )}
 
         {activeView === VIEWS.TRUST && (
           <TrustSuitePage
+            key={`${trustInitialOfficeId ?? 'any'}-${trustInitialOfficerId ?? 'any'}-${trustInitialTab ?? 'default'}`}
             user={user}
             initialOfficeId={trustInitialOfficeId}
+            initialOfficerId={trustInitialOfficerId}
+            initialTab={trustInitialTab}
+            voiceDraft={voiceReportDraft}
+            onVoiceDraftChange={(updated) => setVoiceReportDraft(updated)}
+            onDraftSubmitted={(caseId) => {
+              setVoiceReportDraft(null)
+              setSubmittedCaseId(caseId)
+              setVoiceState(VOICE_STATES.SUBMITTED)
+            }}
             onBack={goBack}
             onHome={() => navigateTo(VIEWS.HOME)}
             onChat={() => navigateTo(VIEWS.CHAT)}
@@ -1015,13 +1534,20 @@ function App() {
 
       <VoiceAssistant
         voiceOpen={voiceOpen}
+        activeView={activeView}
         isListening={isListening}
         isSpeaking={isSpeaking}
         isLoading={isLoading}
         pendingAudioReady={pendingAudioReady}
         voiceStatus={voiceStatus}
+        voiceState={voiceState}
         selectedLanguage={selectedLanguage}
+        sarvamConfigured={sarvamConfigured}
         transcript={transcript}
+        officerContext={officerContext}
+        reportDraft={voiceReportDraft}
+        draftSubmitting={draftSubmitting}
+        submittedCaseId={submittedCaseId}
         openVoiceAssistant={openVoiceAssistant}
         closeVoiceAssistant={closeVoiceAssistant}
         onLanguageChange={(lang) => {
@@ -1036,6 +1562,43 @@ function App() {
         stopPlayback={stopPlayback}
         playPendingAudio={playPendingAudio}
         setVoiceStatus={setVoiceStatus}
+        onQuickReport={() => {
+          stopPlayback()
+          unlockAudioElement()
+          startVoiceReportFromContext('')
+        }}
+        onReviewDraftInForm={() => {
+          const alreadyOnTrust = activeViewRef.current === VIEWS.TRUST
+          if (voiceReportDraft?.office_id) {
+            setTrustInitialOfficeId(voiceReportDraft.office_id)
+            setTrustInitialOfficerId(voiceReportDraft.officer_id)
+            setTrustInitialTab('report')
+            navigateTo(VIEWS.TRUST, {
+              replace: alreadyOnTrust,
+              meta: {
+                trustOfficeId: voiceReportDraft.office_id,
+                trustOfficerId: voiceReportDraft.officer_id,
+                trustTab: 'report',
+              },
+            })
+          } else {
+            navigateTo(VIEWS.TRUST, {
+              replace: alreadyOnTrust,
+              meta: { trustTab: 'report' },
+            })
+          }
+          closeVoiceAssistant()
+        }}
+        onConfirmDraft={() => {
+          stopPlayback()
+          unlockAudioElement()
+          confirmAndSubmitVoiceReport()
+        }}
+        onCancelDraft={() => {
+          setVoiceReportDraft(null)
+          setVoiceState(VOICE_STATES.IDLE)
+          setVoiceStatus('Report draft cancelled.')
+        }}
       />
 
       <AuthModal

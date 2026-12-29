@@ -5,9 +5,12 @@ import {
   AlertTriangle,
   History,
   Lock,
+  CheckCircle2,
+  Eye,
+  X,
 } from 'lucide-react'
-import { apiRequest } from '../lib/api'
-import { LIFECYCLE_STATUSES, CASE_STATUS_META } from '../lib/constants'
+import { apiRequest, getStoredToken } from '../lib/api'
+import { API_BASE_URL, ATTENDANCE_META, CASE_STATUS_META } from '../lib/constants'
 import {
   GlassCard,
   SuiteBackBar,
@@ -30,6 +33,8 @@ export function CommandCentrePage({
   const [complaints, setComplaints] = useState([])
   const [offices, setOffices] = useState([])
   const [auditLogs, setAuditLogs] = useState([])
+  const [selectedDetail, setSelectedDetail] = useState(null)
+  const [decisionReason, setDecisionReason] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [statusMsg, setStatusMsg] = useState('')
@@ -103,18 +108,57 @@ export function CommandCentrePage({
     )
   }
 
-  const updateCase = async (caseId, status, outcome) => {
+  const inspectCase = async (caseId) => {
+    setError('')
+    try {
+      const detail = await apiRequest(`/api/complaints/${encodeURIComponent(caseId)}`)
+      setSelectedDetail(detail)
+      setDecisionReason(detail.complaint.resolution_explanation || '')
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  const updateCase = async (caseId, status, outcome, customReason) => {
+    const reason = (customReason || '').trim()
+    if (!reason || reason.length < 6) {
+      setError('Please enter a brief decision reason (6+ characters) for audit history.')
+      return
+    }
+    setError('')
     try {
       await apiRequest(`/api/complaints/${caseId}/review`, {
         method: 'PATCH',
         body: {
           status,
           verification_outcome: outcome,
-          resolution_explanation: `Updated via Command Centre (${outcome}).`,
+          resolution_explanation: reason,
+          notes: reason,
         },
       })
       setStatusMsg(`Case ${caseId} updated to ${status} (${outcome}).`)
+      setSelectedDetail(null)
+      setDecisionReason('')
       loadAll()
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  const downloadEvidence = async (caseId, file) => {
+    try {
+      const token = getStoredToken()
+      const resp = await fetch(`${API_BASE_URL}/api/complaints/${caseId}/evidence/${file.id}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      if (!resp.ok) throw new Error(`Unable to fetch evidence (${resp.status})`)
+      const blob = await resp.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = file.original_filename
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (err) {
       setError(err.message)
     }
@@ -181,6 +225,164 @@ export function CommandCentrePage({
             ))}
           </div>
 
+          {selectedDetail && (
+            <GlassCard className="space-y-4 border-cyan-400/35 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p className="font-mono text-xs text-cyan-300">
+                    Reviewing {selectedDetail.complaint.case_id}
+                  </p>
+                  <h3 className="text-base font-semibold text-white">
+                    {selectedDetail.complaint.title}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    {selectedDetail.complaint.office_name} · Officer status at report time:{' '}
+                    <strong className="text-cyan-300">
+                      {(ATTENDANCE_META[selectedDetail.complaint.reported_officer_attendance_status] || ATTENDANCE_META.unknown).label}
+                    </strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedDetail(null)}
+                  className="rounded-lg border border-white/10 p-1.5 text-slate-400 hover:text-white"
+                  aria-label="Close review panel"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              <p className="text-xs leading-6 text-slate-200">
+                {selectedDetail.complaint.description}
+              </p>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="rounded-xl border border-white/10 bg-[#0B1427] p-3 text-xs">
+                  <p className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400">
+                    OFFICER EXPLANATIONS
+                  </p>
+                  {selectedDetail.officer_responses.length === 0 ? (
+                    <p className="text-slate-500">No officer explanation submitted yet.</p>
+                  ) : (
+                    selectedDetail.officer_responses.map((r) => (
+                      <div key={r.id} className="mb-2 last:mb-0">
+                        <p className="font-semibold text-cyan-200">
+                          {r.reason_category.replaceAll('_', ' ')}
+                        </p>
+                        <p className="text-slate-300">{r.explanation}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-white/10 bg-[#0B1427] p-3 text-xs">
+                  <p className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400">
+                    EVIDENCE &amp; INTEGRITY
+                  </p>
+                  <p className="text-slate-300">
+                    Geofence: {selectedDetail.complaint.geofence_status} · Chain:{' '}
+                    <span className={selectedDetail.chain_integrity.intact ? 'text-emerald-300' : 'text-rose-300'}>
+                      {selectedDetail.chain_integrity.intact ? 'Intact' : 'Mismatch'} ({selectedDetail.chain_integrity.event_count} events)
+                    </span>
+                  </p>
+                  {selectedDetail.complaint.integrity_flags?.length > 0 && (
+                    <p className="mt-1 text-[11px] text-amber-300">
+                      Flags: {selectedDetail.complaint.integrity_flags.join(', ')}
+                    </p>
+                  )}
+                  {selectedDetail.evidence_metadata?.length > 0 ? (
+                    <div className="mt-2 space-y-1">
+                      {selectedDetail.evidence_metadata.map((ev) => (
+                        <button
+                          key={ev.id}
+                          type="button"
+                          onClick={() => downloadEvidence(selectedDetail.complaint.case_id, ev)}
+                          className="block w-full rounded-lg border border-cyan-400/25 bg-cyan-400/10 px-2.5 py-1 text-left text-[10px] text-cyan-200 hover:bg-cyan-400/20"
+                        >
+                          Download {ev.original_filename} ({ev.purpose})
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="mt-1 text-slate-500">No private files attached.</p>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2 border-t border-white/[0.07] pt-3">
+                <label className="block text-[11px] font-semibold text-slate-300">
+                  Administrator Decision Reason (required for audit trail)
+                </label>
+                <textarea
+                  rows={2}
+                  value={decisionReason}
+                  onChange={(e) => setDecisionReason(e.target.value)}
+                  placeholder="Record factual basis for verifying, accepting explanation, rejecting, or escalating..."
+                  className="w-full rounded-xl border border-white/10 bg-[#0B1427] p-2.5 text-xs text-white"
+                />
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCase(
+                        selectedDetail.complaint.case_id,
+                        'Resolved',
+                        'explained_authorized',
+                        decisionReason
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/30 bg-emerald-400/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-400/25"
+                  >
+                    <CheckCircle2 size={13} />
+                    Accept Explanation (Excluded)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCase(
+                        selectedDetail.complaint.case_id,
+                        'Resolved',
+                        'verified_issue',
+                        decisionReason
+                      )
+                    }
+                    className="rounded-lg border border-amber-400/30 bg-amber-400/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/25"
+                  >
+                    Verify Issue (Affects Score)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCase(
+                        selectedDetail.complaint.case_id,
+                        'Rejected with Explanation',
+                        'dismissed',
+                        decisionReason
+                      )
+                    }
+                    className="rounded-lg border border-slate-500/40 bg-slate-500/15 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-500/25"
+                  >
+                    Reject with Reason (Excluded)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCase(
+                        selectedDetail.complaint.case_id,
+                        'Escalated',
+                        selectedDetail.complaint.verification_outcome,
+                        decisionReason
+                      )
+                    }
+                    className="rounded-lg border border-rose-400/30 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+                  >
+                    Escalate
+                  </button>
+                </div>
+              </div>
+            </GlassCard>
+          )}
+
           <GlassCard className="p-5">
             <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-white">
               <ShieldCheck size={16} className="text-cyan-300" />
@@ -196,37 +398,20 @@ export function CommandCentrePage({
                     <p className="font-mono text-[11px] text-cyan-300">{c.case_id}</p>
                     <p className="font-medium text-white">{c.title}</p>
                     <p className="text-[11px] text-slate-400">
-                      {c.office_name} · Outcome: {c.verification_outcome}
+                      {c.office_name} · Officer status at report: {c.reported_officer_attendance_status} · Outcome: {c.verification_outcome}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusPill className={CASE_STATUS_META[c.status] || 'border-slate-500/30 text-slate-300'}>
                       {c.status}
                     </StatusPill>
-                    <select
-                      defaultValue={c.status}
-                      onChange={(e) =>
-                        updateCase(c.case_id, e.target.value, c.verification_outcome)
-                      }
-                      className="rounded-lg border border-white/10 bg-[#070B18] px-2 py-1 text-[11px] text-white"
-                    >
-                      {LIFECYCLE_STATUSES.map((st) => (
-                        <option key={st} value={st}>{st}</option>
-                      ))}
-                    </select>
                     <button
                       type="button"
-                      onClick={() => updateCase(c.case_id, 'Resolved', 'explained_authorized')}
-                      className="rounded-lg border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-1 text-[10px] text-emerald-200"
+                      onClick={() => inspectCase(c.case_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-400/20"
                     >
-                      Accept Explanation
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateCase(c.case_id, 'Resolved', 'verified_issue')}
-                      className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-[10px] text-amber-200"
-                    >
-                      Verify Issue
+                      <Eye size={13} />
+                      Inspect &amp; Decide
                     </button>
                   </div>
                 </div>

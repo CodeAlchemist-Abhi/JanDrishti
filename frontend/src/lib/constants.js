@@ -4,6 +4,7 @@ export const API_BASE_URL = (
 
 export const API_URL = `${API_BASE_URL}/api/chat`
 export const TTS_URL = `${API_BASE_URL}/api/tts`
+export const STT_URL = `${API_BASE_URL}/api/stt`
 export const HEALTH_URL = `${API_BASE_URL}/health`
 
 export const LANGUAGES = {

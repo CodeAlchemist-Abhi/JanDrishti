@@ -179,8 +179,21 @@ export function IntelligenceSuitePage({ onBack, onHome, onChat, hasMessages }) {
                 </div>
 
                 <p className="text-[11px] text-slate-500">
-                  Avg Ack: {s.avg_acknowledgement_hours != null ? `${s.avg_acknowledgement_hours}h` : 'N/A'} · Avg Resolution: {s.avg_resolution_hours != null ? `${s.avg_resolution_hours}h` : 'N/A'} · Rating: {s.avg_citizen_rating != null ? `${s.avg_citizen_rating}/5` : 'N/A'}
+                  Avg Ack: {s.avg_acknowledgement_hours != null ? `${s.avg_acknowledgement_hours}h` : 'N/A'} · Avg Resolution: {s.avg_resolution_hours != null ? `${s.avg_resolution_hours}h` : 'N/A'} · Rating: {s.avg_citizen_rating != null ? `${s.avg_citizen_rating}/5` : 'N/A'} · Dismissed: {s.dismissed_count ?? 0}
                 </p>
+
+                <p className="text-[10px] text-slate-500">
+                  Period: {s.reporting_period} · Source: {s.data_source}
+                </p>
+
+                {s.attendance_breakdown_simulated && (
+                  <p className="text-[10px] text-cyan-300/80">
+                    Attendance (Simulated, {s.officers_total} officers):{' '}
+                    {Object.entries(s.attendance_breakdown_simulated)
+                      .map(([k, v]) => `${k.replaceAll('_', ' ')}=${v}`)
+                      .join(', ')}
+                  </p>
+                )}
               </GlassCard>
             ))}
           </div>

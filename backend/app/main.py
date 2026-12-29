@@ -39,6 +39,9 @@ app.add_middleware(
         "X-TTS-Synth-Ms",
         "X-TTS-Total-Ms",
         "X-TTS-Audio-Duration-Ms",
+        "X-TTS-Provider",
+        "X-TTS-Model",
+        "X-TTS-Fallback-Used",
     ],
 )
 

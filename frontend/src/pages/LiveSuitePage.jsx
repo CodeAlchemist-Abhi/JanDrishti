@@ -26,13 +26,23 @@ const TABS = [
   { id: 'alerts', label: 'Disruptions', icon: AlertTriangle },
 ]
 
-export function LiveSuitePage({ onBack, onHome, onChat, hasMessages, onReportIssue }) {
+export function LiveSuitePage({
+  onBack,
+  onHome,
+  onChat,
+  hasMessages,
+  onReportIssue,
+  initialOfficeId = null,
+  selectedOfficerId = null,
+  onContextChange,
+}) {
   const [tab, setTab] = useState('offices')
   const [offices, setOffices] = useState([])
   const [services, setServices] = useState([])
   const [queues, setQueues] = useState([])
   const [disruptions, setDisruptions] = useState([])
   const [selectedOffice, setSelectedOffice] = useState(null)
+  const [focusedOfficerId, setFocusedOfficerId] = useState(selectedOfficerId)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -73,18 +83,55 @@ export function LiveSuitePage({ onBack, onHome, onChat, hasMessages, onReportIss
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const openOfficeDetail = async (id) => {
+  const emitOfficerContext = (detail, officer) => {
+    if (!onContextChange) return
+    if (!detail) {
+      onContextChange(null)
+      return
+    }
+    const off = detail.office
+    onContextChange({
+      office_id: off.id,
+      office_name: off.name,
+      officer_id: officer ? officer.id : null,
+      officer_name: officer ? officer.full_name : null,
+      designation: officer ? officer.designation : null,
+      attendance_status: officer ? officer.attendance_status : null,
+      data_source: officer ? officer.data_source : off.data_source,
+      last_updated: officer ? officer.last_updated : off.last_updated,
+    })
+  }
+
+  const openOfficeDetail = async (id, preferredOfficerId = null) => {
     setLoading(true)
     setError('')
     try {
       const detail = await apiRequest(`/api/offices/${id}`)
       setSelectedOffice(detail)
+      const offList = detail.officers || []
+      const chosen =
+        (preferredOfficerId && offList.find((o) => Number(o.id) === Number(preferredOfficerId))) ||
+        offList[0] ||
+        null
+      setFocusedOfficerId(chosen ? chosen.id : null)
+      emitOfficerContext(detail, chosen)
     } catch (err) {
       setError(err.message)
     } finally {
       setLoading(false)
     }
   }
+
+  useEffect(() => {
+    if (initialOfficeId) {
+      const timer = window.setTimeout(() => {
+        openOfficeDetail(initialOfficeId, selectedOfficerId)
+      }, 0)
+      return () => window.clearTimeout(timer)
+    }
+    return undefined
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialOfficeId, selectedOfficerId])
 
   const runBeforeYouVisit = async (e) => {
     e.preventDefault()
@@ -112,7 +159,11 @@ export function LiveSuitePage({ onBack, onHome, onChat, hasMessages, onReportIss
           title={off.name}
           subtitle={off.department_name}
           backLabel="Back to Offices"
-          onBack={() => setSelectedOffice(null)}
+          onBack={() => {
+            setSelectedOffice(null)
+            setFocusedOfficerId(null)
+            emitOfficerContext(null, null)
+          }}
           onHome={onHome}
           onChat={onChat}
           hasMessages={hasMessages}
@@ -124,36 +175,91 @@ export function LiveSuitePage({ onBack, onHome, onChat, hasMessages, onReportIss
         </DisclaimerBanner>
 
         <div className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2">
-          <GlassCard className="space-y-2 p-5">
-            <h3 className="text-sm font-semibold text-white">Office Details</h3>
-            <p className="text-xs text-slate-300">{off.address}</p>
-            <p className="text-xs text-slate-400">District: {off.district}</p>
-            <p className="text-xs text-slate-400">Hours: {off.working_hours}</p>
-            <p className="text-xs text-slate-500">Contact: {off.contact_info}</p>
-            <p className="text-[11px] text-amber-300">
-              Coordinates: {off.coordinates_source === 'UNAVAILABLE' ? 'Unavailable (not pinned)' : `${off.latitude}, ${off.longitude} (${off.coordinates_source})`}
-            </p>
+          <GlassCard className="space-y-3 p-5">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Office Details</h3>
+              <p className="mt-1 text-xs text-slate-300">{off.address}</p>
+              <p className="mt-1 text-xs text-slate-400">District: {off.district}</p>
+              <p className="text-xs text-slate-400">Hours: {off.working_hours}</p>
+              <p className="text-xs text-slate-500">Contact: {off.contact_info}</p>
+              <p className="mt-1 text-[11px] text-amber-300">
+                Coordinates: {off.coordinates_source === 'UNAVAILABLE' ? 'Unavailable (not pinned)' : `${off.latitude}, ${off.longitude} (${off.coordinates_source})`}
+              </p>
+              <p className="text-[10px] text-slate-500">
+                Office record updated: {off.last_updated} · Source: {off.data_source}
+              </p>
+            </div>
+
+            {(selectedOffice.working_hours || []).length > 0 && (
+              <div className="border-t border-white/[0.07] pt-3">
+                <p className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400">
+                  SCHEDULED OFFICE HOURS (SIMULATED)
+                </p>
+                <div className="grid grid-cols-1 gap-1 text-[11px] sm:grid-cols-2">
+                  {selectedOffice.working_hours.map((wh) => (
+                    <div
+                      key={wh.id}
+                      className="flex justify-between rounded-lg bg-[#0B1427] px-2.5 py-1"
+                    >
+                      <span className="text-slate-300">{wh.day_of_week}</span>
+                      <span className={wh.is_closed ? 'text-slate-500' : 'text-cyan-300'}>
+                        {wh.is_closed ? 'Closed' : `${wh.open_time}–${wh.close_time}`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
-              onClick={() => onReportIssue(off.id)}
+              onClick={() => onReportIssue(off.id, null)}
               className="mt-2 inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/30 bg-cyan-400/10 px-3 py-1.5 text-xs text-cyan-200 hover:bg-cyan-400/20"
             >
-              Report unavailability (GeoProof)
+              Report office unavailability (GeoProof)
             </button>
           </GlassCard>
 
           <GlassCard className="p-5">
             <h3 className="mb-3 text-sm font-semibold text-white">
-              Assigned Officers &amp; Records
+              Assigned Officers &amp; Attendance Records
             </h3>
             <div className="space-y-2.5">
               {(selectedOffice.officers || []).map((o) => {
                 const meta = ATTENDANCE_META[o.attendance_status] || ATTENDANCE_META.unknown
+                const isFocused = Number(focusedOfficerId) === Number(o.id)
                 return (
-                  <div key={o.id} className="rounded-xl border border-white/10 bg-[#0B1427] p-3">
+                  <div
+                    key={o.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      setFocusedOfficerId(o.id)
+                      emitOfficerContext(selectedOffice, o)
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setFocusedOfficerId(o.id)
+                        emitOfficerContext(selectedOffice, o)
+                      }
+                    }}
+                    className={`cursor-pointer rounded-xl border p-3 transition ${
+                      isFocused
+                        ? 'border-cyan-400/50 bg-cyan-400/[0.06] shadow-[0_0_20px_rgba(34,211,238,0.08)]'
+                        : 'border-white/10 bg-[#0B1427] hover:border-cyan-400/30'
+                    }`}
+                  >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <p className="text-xs font-semibold text-white">{o.full_name}</p>
+                        <p className="text-xs font-semibold text-white">
+                          {o.full_name}
+                          {isFocused && (
+                            <span className="ml-2 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-1.5 py-0.5 text-[9px] font-medium text-cyan-300">
+                              Voice context
+                            </span>
+                          )}
+                        </p>
                         <p className="text-[11px] text-slate-400">
                           {o.designation} {o.counter_label ? `· ${o.counter_label}` : ''}
                         </p>
@@ -161,6 +267,25 @@ export function LiveSuitePage({ onBack, onHome, onChat, hasMessages, onReportIss
                       <StatusPill className={meta.cls}>{meta.label}</StatusPill>
                     </div>
                     <p className="mt-1.5 text-[11px] text-slate-400">{o.availability_note}</p>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] pt-2 text-[10px] text-slate-500">
+                      <span>
+                        Source: {o.data_source} · {o.attendance_verified ? 'Verified' : 'Unverified record'} · Updated: {o.last_updated}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setFocusedOfficerId(o.id)
+                          emitOfficerContext(selectedOffice, o)
+                          onReportIssue(off.id, o.id)
+                        }}
+                        className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1 text-[10px] font-medium text-amber-200 hover:bg-amber-400/20"
+                      >
+                        {o.attendance_status === 'present'
+                          ? 'Marked Present — Report Unavailable'
+                          : 'Report Issue'}
+                      </button>
+                    </div>
                   </div>
                 )
               })}
@@ -245,7 +370,7 @@ export function LiveSuitePage({ onBack, onHome, onChat, hasMessages, onReportIss
                 </button>
                 <button
                   type="button"
-                  onClick={() => onReportIssue(off.id)}
+                  onClick={() => onReportIssue(off.id, null)}
                   className="rounded-xl border border-white/10 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/[0.05]"
                 >
                   GeoProof Report

@@ -25,6 +25,15 @@ PRIVATE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
+# Sarvam AI voice config (Telugu STT/TTS primary; Piper remains automatic fallback)
+SARVAM_API_KEY = (os.getenv("SARVAM_API_KEY") or "").strip()
+SARVAM_API_BASE = (os.getenv("SARVAM_API_BASE") or "https://api.sarvam.ai").rstrip("/")
+SARVAM_TTS_MODEL = (os.getenv("SARVAM_TTS_MODEL") or "bulbul:v3").strip()
+SARVAM_TTS_SPEAKER = (os.getenv("SARVAM_TTS_SPEAKER") or "shubh").strip()
+SARVAM_STT_MODEL = (os.getenv("SARVAM_STT_MODEL") or "saaras:v3").strip()
+SARVAM_TIMEOUT_SECONDS = float(os.getenv("SARVAM_TIMEOUT_SECONDS") or "25")
+MAX_STT_BYTES = 10 * 1024 * 1024  # 10 MB
+
 # Auth signing key: use env var if configured, otherwise an ephemeralCSPRNG key
 AUTH_SECRET_KEY = (os.getenv("AUTH_SECRET_KEY") or "").strip() or secrets.token_hex(32)
 TOKEN_TTL_SECONDS = int(os.getenv("TOKEN_TTL_SECONDS", str(60 * 60 * 12)))

@@ -41,6 +41,7 @@ def compute_trust_scorecards() -> dict[str, Any]:
             verified_issues = [c for c in all_cases if c["is_verified_for_score"] == 1]
             unverified_count = sum(1 for c in all_cases if c["verification_outcome"] == "unverified")
             explained_count = sum(1 for c in all_cases if c["verification_outcome"] == "explained_authorized")
+            dismissed_count = sum(1 for c in all_cases if c["verification_outcome"] == "dismissed")
             resolved_cases = [c for c in all_cases if c["resolved_at"]]
             ack_hours = [
                 h for h in (_hours_between(c["created_at"], c["acknowledged_at"]) for c in all_cases) if h is not None
@@ -63,9 +64,11 @@ def compute_trust_scorecards() -> dict[str, Any]:
             officers = conn.execute(
                 "SELECT attendance_status FROM officers WHERE office_id = ?", (oid,)
             ).fetchall()
-            present_or_field = sum(
-                1 for o in officers if o["attendance_status"] in ("present", "field_duty")
-            )
+            attendance_breakdown: dict[str, int] = {}
+            for o in officers:
+                st = o["attendance_status"] or "unknown"
+                attendance_breakdown[st] = attendance_breakdown.get(st, 0) + 1
+            present_or_field = attendance_breakdown.get("present", 0) + attendance_breakdown.get("field_duty", 0)
             # Only compute a numeric reliability index when there is verified observation context
             verified_obs = len(verified_issues) + len(resolved_cases) + len(feedback_rows)
             reliability_index = None
@@ -85,6 +88,7 @@ def compute_trust_scorecards() -> dict[str, Any]:
                 "verified_issues_count": len(verified_issues),
                 "unverified_allegations_excluded": unverified_count,
                 "explained_authorized_count": explained_count,
+                "dismissed_count": dismissed_count,
                 "total_cases_observed": len(all_cases),
                 "resolved_cases_count": len(resolved_cases),
                 "pending_cases_count": sum(
@@ -97,6 +101,7 @@ def compute_trust_scorecards() -> dict[str, Any]:
                 "avg_citizen_rating": avg_rating,
                 "officers_total": len(officers),
                 "officers_present_or_field_simulated": present_or_field,
+                "attendance_breakdown_simulated": attendance_breakdown,
                 "service_reliability_index": reliability_index,
                 "insufficient_data_for_ranking": reliability_index is None,
             })

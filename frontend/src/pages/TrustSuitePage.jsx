@@ -8,8 +8,8 @@ import {
   MessageSquarePlus,
   LoaderCircle,
 } from 'lucide-react'
-import { apiRequest } from '../lib/api'
-import { CASE_STATUS_META } from '../lib/constants'
+import { apiRequest, getStoredToken } from '../lib/api'
+import { API_BASE_URL, ATTENDANCE_META, CASE_STATUS_META } from '../lib/constants'
 import {
   GlassCard,
   SuiteBackBar,
@@ -22,13 +22,18 @@ import {
 export function TrustSuitePage({
   user,
   initialOfficeId = null,
+  initialOfficerId = null,
+  initialTab = null,
+  voiceDraft = null,
+  onVoiceDraftChange,
+  onDraftSubmitted,
   onBack,
   onHome,
   onChat,
   hasMessages,
   onOpenAuth,
 }) {
-  const [tab, setTab] = useState(initialOfficeId ? 'report' : 'track')
+  const [tab, setTab] = useState(initialTab || (initialOfficeId || voiceDraft ? 'report' : 'track'))
   const [offices, setOffices] = useState([])
   const [officers, setOfficers] = useState([])
   const [complaints, setComplaints] = useState([])
@@ -37,11 +42,23 @@ export function TrustSuitePage({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
-  // GeoProof form
-  const [officeId, setOfficeId] = useState(initialOfficeId ? String(initialOfficeId) : '')
-  const [officerId, setOfficerId] = useState('')
-  const [title, setTitle] = useState('')
-  const [description, setDescription] = useState('')
+  // GeoProof form (pre-populated from voiceDraft when present; always editable)
+  const [officeId, setOfficeId] = useState(
+    voiceDraft?.office_id
+      ? String(voiceDraft.office_id)
+      : initialOfficeId
+        ? String(initialOfficeId)
+        : ''
+  )
+  const [officerId, setOfficerId] = useState(
+    voiceDraft?.officer_id
+      ? String(voiceDraft.officer_id)
+      : initialOfficerId
+        ? String(initialOfficerId)
+        : ''
+  )
+  const [title, setTitle] = useState(voiceDraft?.title || '')
+  const [description, setDescription] = useState(voiceDraft?.description || '')
   const [coords, setCoords] = useState(null)
   const [gpsStatus, setGpsStatus] = useState('')
   const [photoFile, setPhotoFile] = useState(null)
@@ -52,6 +69,7 @@ export function TrustSuitePage({
   // Officer response form
   const [reasonCategory, setReasonCategory] = useState('authorized_field_duty')
   const [explanation, setExplanation] = useState('')
+  const [respEvidence, setRespEvidence] = useState(null)
   const [respBusy, setRespBusy] = useState(false)
 
   // Feedback form on resolved case
@@ -59,6 +77,25 @@ export function TrustSuitePage({
   const [fbComment, setFbComment] = useState('')
   const [fbConfirmed, setFbConfirmed] = useState(true)
   const [fbMessage, setFbMessage] = useState('')
+
+  // Keep editable form synced when voice assistant collects additional details
+  useEffect(() => {
+    if (!voiceDraft) return
+    const timer = window.setTimeout(() => {
+      if (voiceDraft.office_id) setOfficeId(String(voiceDraft.office_id))
+      if (voiceDraft.officer_id) setOfficerId(String(voiceDraft.officer_id))
+      if (voiceDraft.title) setTitle(voiceDraft.title)
+      if (voiceDraft.description) setDescription(voiceDraft.description)
+      setTab('report')
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [voiceDraft])
+
+  const syncDraft = (patch) => {
+    if (onVoiceDraftChange && voiceDraft) {
+      onVoiceDraftChange({ ...voiceDraft, ...patch })
+    }
+  }
 
   const loadData = () => {
     setLoading(true)
@@ -153,6 +190,7 @@ export function TrustSuitePage({
       setDescription('')
       setPhotoFile(null)
       setConsent(false)
+      if (onDraftSubmitted) onDraftSubmitted(res.complaint.case_id)
       loadData()
     } catch (err) {
       setError(err.message)
@@ -170,11 +208,13 @@ export function TrustSuitePage({
       const form = new FormData()
       form.append('reason_category', reasonCategory)
       form.append('explanation', explanation)
+      if (respEvidence) form.append('evidence', respEvidence)
       await apiRequest(`/api/complaints/${selectedCase.complaint.case_id}/officer-response`, {
         method: 'POST',
         body: form,
       })
       setExplanation('')
+      setRespEvidence(null)
       await openCase(selectedCase.complaint.case_id)
     } catch (err) {
       setError(err.message)
@@ -194,6 +234,25 @@ export function TrustSuitePage({
       setFbMessage('Feedback recorded. Thank you!')
       setFbComment('')
       await openCase(selectedCase.complaint.case_id)
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  const downloadEvidence = async (caseId, file) => {
+    try {
+      const token = getStoredToken()
+      const resp = await fetch(`${API_BASE_URL}/api/complaints/${caseId}/evidence/${file.id}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      if (!resp.ok) throw new Error(`Unable to fetch evidence (${resp.status})`)
+      const blob = await resp.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = file.original_filename
+      a.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     } catch (err) {
       setError(err.message)
     }
@@ -232,10 +291,16 @@ export function TrustSuitePage({
             <h3 className="text-base font-semibold text-white">{c.title}</h3>
             <p className="text-sm text-slate-300">{c.description}</p>
             <div className="flex flex-wrap gap-2 pt-2 text-[11px] text-slate-400">
-              <span>Outcome: <strong className="text-slate-200">{c.verification_outcome}</strong></span>
+              <span>Officer status at report time: <strong className="text-cyan-300">{(ATTENDANCE_META[c.reported_officer_attendance_status] || ATTENDANCE_META.unknown).label}</strong></span>
+              <span>· Outcome: <strong className="text-slate-200">{c.verification_outcome}</strong></span>
               <span>· Geofence: <strong className="text-cyan-300">{c.geofence_status}</strong></span>
               <span>· Affects score: <strong>{c.is_verified_for_score ? 'Yes (verified)' : 'No (excluded)'}</strong></span>
             </div>
+            {c.reported_officer_attendance_status === 'present' && (
+              <p className="rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-1.5 text-[11px] text-amber-200">
+                Citizen report alleges unavailability despite attendance record showing <strong>Present</strong> — distinct from a confirmed absence record.
+              </p>
+            )}
             {c.integrity_flags?.length > 0 && (
               <p className="text-[11px] text-amber-300">
                 Integrity flags: {c.integrity_flags.join(', ')}
@@ -245,6 +310,32 @@ export function TrustSuitePage({
               <p className="rounded-xl border border-emerald-400/20 bg-emerald-400/[0.05] p-3 text-xs text-emerald-200">
                 Resolution explanation: {c.resolution_explanation}
               </p>
+            )}
+            {selectedCase.evidence_metadata?.length > 0 && (
+              <div className="mt-3 border-t border-white/[0.07] pt-3">
+                <p className="mb-1.5 text-[10px] font-semibold tracking-wider text-slate-400">
+                  PRIVATE EVIDENCE METADATA (AUTHORIZED ACCESS ONLY)
+                </p>
+                <div className="space-y-1.5">
+                  {selectedCase.evidence_metadata.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[#0B1427] px-3 py-2 text-[11px]"
+                    >
+                      <span className="text-slate-300">
+                        {ev.original_filename} ({ev.purpose}, {ev.size_bytes} B) · SHA-256: <code className="text-slate-400">{ev.sha256_hash.slice(0, 14)}…</code>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => downloadEvidence(c.case_id, ev)}
+                        className="rounded-md border border-cyan-400/30 bg-cyan-400/10 px-2.5 py-1 text-[10px] text-cyan-200 hover:bg-cyan-400/20"
+                      >
+                        Download
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
           </GlassCard>
 
@@ -291,34 +382,52 @@ export function TrustSuitePage({
             )}
 
             {(user?.role === 'officer' || user?.role === 'admin') && (
-              <form onSubmit={handleOfficerResponse} className="mt-4 space-y-2.5 border-t border-white/[0.07] pt-4">
-                <select
-                  value={reasonCategory}
-                  onChange={(e) => setReasonCategory(e.target.value)}
-                  className="w-full rounded-xl border border-white/10 bg-[#0B1427] px-3 py-2 text-xs text-white"
-                >
-                  <option value="authorized_field_duty">Authorised Field Duty</option>
-                  <option value="official_meeting">Official Meeting</option>
-                  <option value="emergency">Emergency</option>
-                  <option value="approved_leave">Approved Leave</option>
-                  <option value="temporary_assignment">Temporary Assignment</option>
-                  <option value="other_legitimate">Other Legitimate Reason</option>
-                </select>
-                <textarea
-                  rows={2}
-                  value={explanation}
-                  onChange={(e) => setExplanation(e.target.value)}
-                  placeholder="Submit factual explanation..."
-                  className="w-full rounded-xl border border-white/10 bg-[#0B1427] p-2.5 text-xs text-white"
-                />
-                <button
-                  type="submit"
-                  disabled={respBusy || !explanation.trim()}
-                  className="rounded-xl bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
-                >
-                  {respBusy ? 'Submitting...' : 'Submit Explanation'}
-                </button>
-              </form>
+              user.role === 'officer' && Number(user.office_id) !== Number(c.office_id) ? (
+                <p className="mt-3 border-t border-white/[0.07] pt-3 text-xs text-amber-300">
+                  This case belongs to a different office. Officers may only submit explanations for assigned office cases.
+                </p>
+              ) : (
+                <form onSubmit={handleOfficerResponse} className="mt-4 space-y-2.5 border-t border-white/[0.07] pt-4">
+                  <select
+                    value={reasonCategory}
+                    onChange={(e) => setReasonCategory(e.target.value)}
+                    className="w-full rounded-xl border border-white/10 bg-[#0B1427] px-3 py-2 text-xs text-white"
+                  >
+                    <option value="authorized_field_duty">Authorised Field Duty</option>
+                    <option value="official_meeting">Official Meeting</option>
+                    <option value="emergency">Emergency</option>
+                    <option value="approved_leave">Approved Leave</option>
+                    <option value="temporary_assignment">Temporary Assignment</option>
+                    <option value="other_legitimate">Other Legitimate Reason</option>
+                  </select>
+                  <textarea
+                    rows={2}
+                    value={explanation}
+                    onChange={(e) => setExplanation(e.target.value)}
+                    placeholder="Submit factual explanation..."
+                    className="w-full rounded-xl border border-white/10 bg-[#0B1427] p-2.5 text-xs text-white"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-[11px] text-slate-300 hover:bg-white/[0.06]">
+                      <Camera size={13} />
+                      {respEvidence ? respEvidence.name : 'Attach supporting evidence (optional)'}
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,application/pdf"
+                        onChange={(e) => setRespEvidence(e.target.files?.[0] || null)}
+                        className="hidden"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={respBusy || !explanation.trim()}
+                      className="rounded-xl bg-cyan-600 px-4 py-2 text-xs font-semibold text-white hover:bg-cyan-500 disabled:opacity-50"
+                    >
+                      {respBusy ? 'Submitting...' : 'Submit Explanation'}
+                    </button>
+                  </div>
+                </form>
+              )
             )}
           </GlassCard>
 
@@ -477,6 +586,12 @@ export function TrustSuitePage({
             <strong>Privacy &amp; Fairness Notice:</strong> Reports are treated as allegations awaiting independent verification — never automatic misconduct findings. Avoid photographing bystanders or sensitive identity documents.
           </DisclaimerBanner>
 
+          {voiceDraft && (
+            <div className="rounded-xl border border-cyan-400/30 bg-cyan-400/[0.06] px-4 py-2.5 text-xs text-cyan-200">
+              Pre-filled by voice assistant for review — edit any field below, optionally attach GPS/photo, check consent, and submit when ready.
+            </div>
+          )}
+
           <GlassCard className="p-5">
             <form onSubmit={handleSubmitReport} className="space-y-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -485,6 +600,13 @@ export function TrustSuitePage({
                   onChange={(e) => {
                     setOfficeId(e.target.value)
                     setOfficerId('')
+                    const matchedOff = offices.find((o) => String(o.id) === e.target.value)
+                    syncDraft({
+                      office_id: matchedOff ? matchedOff.id : null,
+                      office_name: matchedOff ? matchedOff.name : '',
+                      officer_id: null,
+                      officer_name: '',
+                    })
                   }}
                   required
                   className="rounded-xl border border-white/10 bg-[#0B1427] px-3 py-2.5 text-sm text-white"
@@ -495,20 +617,34 @@ export function TrustSuitePage({
                 </select>
                 <select
                   value={officerId}
-                  onChange={(e) => setOfficerId(e.target.value)}
+                  onChange={(e) => {
+                    setOfficerId(e.target.value)
+                    const matched = officeOfficers.find((o) => String(o.officer_id) === e.target.value)
+                    syncDraft({
+                      officer_id: matched ? matched.officer_id : null,
+                      officer_name: matched ? matched.full_name : '',
+                      attendance_status: matched ? matched.attendance_status : 'unknown',
+                    })
+                  }}
                   className="rounded-xl border border-white/10 bg-[#0B1427] px-3 py-2.5 text-sm text-white"
                 >
                   <option value="">General counter / Select officer (optional)</option>
-                  {officeOfficers.map((o) => (
-                    <option key={o.officer_id} value={o.officer_id}>
-                      {o.full_name} — {o.designation}
-                    </option>
-                  ))}
+                  {officeOfficers.map((o) => {
+                    const meta = ATTENDANCE_META[o.attendance_status] || ATTENDANCE_META.unknown
+                    return (
+                      <option key={o.officer_id} value={o.officer_id}>
+                        {o.full_name} — {o.designation} [{meta.label}]
+                      </option>
+                    )
+                  })}
                 </select>
               </div>
               <input
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => {
+                  setTitle(e.target.value)
+                  syncDraft({ title: e.target.value })
+                }}
                 placeholder="Brief factual summary"
                 required
                 minLength={4}
@@ -517,7 +653,10 @@ export function TrustSuitePage({
               <textarea
                 rows={3}
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => {
+                  setDescription(e.target.value)
+                  syncDraft({ description: e.target.value })
+                }}
                 placeholder="Describe what happened factually (time visited, counter number, posted signage)..."
                 required
                 minLength={10}

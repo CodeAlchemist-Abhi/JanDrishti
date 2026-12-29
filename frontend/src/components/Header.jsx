@@ -16,12 +16,12 @@ import { VIEWS } from '../lib/constants'
 
 const NAV_ITEMS = [
   { id: VIEWS.HOME, label: 'Home', icon: Home },
-  { id: VIEWS.CHAT, label: 'Chat', icon: MessageCircle },
-  { id: VIEWS.AI, label: 'AI', icon: Sparkles },
   { id: VIEWS.LIVE, label: 'Live', icon: Building2 },
   { id: VIEWS.TRUST, label: 'Trust', icon: ShieldAlert },
   { id: VIEWS.INTELLIGENCE, label: 'Intel', icon: BarChart3 },
   { id: VIEWS.CONNECT, label: 'Connect', icon: MapPin },
+  { id: VIEWS.CHAT, label: 'Chat', icon: MessageCircle },
+  { id: VIEWS.AI, label: 'AI', icon: Sparkles },
 ]
 
 export function Header({
